@@ -30,6 +30,22 @@
 
 namespace {
 
+void* AlignedAlloc(size_t alignment, size_t bytes) {
+#if defined(_WIN32)
+	return _aligned_malloc(bytes, alignment);
+#else
+	return std::aligned_alloc(alignment, bytes);
+#endif
+}
+
+void AlignedFree(void* memory) {
+#if defined(_WIN32)
+	_aligned_free(memory);
+#else
+	std::free(memory);
+#endif
+}
+
 using namespace Libs::Graphics;
 namespace Recompiler = Libs::Graphics::ShaderRecompiler;
 using BindingKind    = Recompiler::IR::DescriptorBindingKind;
@@ -3159,8 +3175,8 @@ void RuntimeImageTablesCost(const Gpu& gpu, uint32_t entries, uint32_t samples, 
 	texture_count = std::max(texture_count, 1u);
 	const auto texel_bytes = size_t {entries} * 0x100u;
 	const auto table_bytes = std::max<size_t>(size_t {entries} * 32u, TableLanes * 16u);
-	auto* texels = static_cast<uint8_t*>(std::aligned_alloc(256, texel_bytes));
-	auto* table  = static_cast<uint32_t*>(std::aligned_alloc(256, (table_bytes + 255u) & ~size_t {255u}));
+	auto* texels = static_cast<uint8_t*>(AlignedAlloc(256, texel_bytes));
+	auto* table  = static_cast<uint32_t*>(AlignedAlloc(256, (table_bytes + 255u) & ~size_t {255u}));
 	std::memset(texels, 0, texel_bytes);
 	const auto texture_descriptor = [&](uint32_t texture) {
 		const auto base = reinterpret_cast<uintptr_t>(texels + size_t {texture} * 0x100u) >> 8u;
@@ -3246,8 +3262,8 @@ void RuntimeImageTablesCost(const Gpu& gpu, uint32_t entries, uint32_t samples, 
 	const auto subgroup32    = ComputeSubgroup32(gpu, TableLanes);
 	if (!lane_local && subgroup32 == Subgroup32::Unavailable) {
 		std::printf("%s: table cost: skipped, the program needs a 32-lane compute subgroup\n", Name);
-		std::free(texels);
-		std::free(table);
+		AlignedFree(texels);
+		AlignedFree(table);
 		return;
 	}
 	std::vector<SampledTexture> textures(texture_count);
@@ -3344,8 +3360,8 @@ void RuntimeImageTablesCost(const Gpu& gpu, uint32_t entries, uint32_t samples, 
 		gpu.device.destroyImage(texture.image);
 		gpu.device.freeMemory(texture.memory);
 	}
-	std::free(texels);
-	std::free(table);
+	AlignedFree(texels);
+	AlignedFree(table);
 }
 
 int main(int argc, char** argv) {
