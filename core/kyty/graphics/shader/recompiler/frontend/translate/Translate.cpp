@@ -5,7 +5,12 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdlib>
+#include <map>
+#include <optional>
+#include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler::Frontend {
@@ -759,7 +764,10 @@ void Translator::AddBranchCondition(const CFG::Graph& graph, const CFG::BasicBlo
 			case CFG::BranchCondition::Always: condition = IR::U1(IR::Value(true)); break;
 			case CFG::BranchCondition::SccNonZero: condition = ir.GetScc(); break;
 			case CFG::BranchCondition::VccNonZero: condition = ir.GetVcc(); break;
-			case CFG::BranchCondition::ExecNonZero: condition = ir.GetExec(); break;
+			case CFG::BranchCondition::ExecNonZero:
+				if (lane_branch) return zero ? ir.LogicalNot(ir.GetExec()) : ir.GetExec();
+				condition = ir.GetExec();
+				break;
 			case CFG::BranchCondition::ScalarInstruction:
 				EXIT_IF(instruction_branch_condition.IsEmpty());
 				condition = instruction_branch_condition;
@@ -807,6 +815,169 @@ void Translator::AddBranchCondition(const CFG::Graph& graph, const CFG::BasicBlo
 }
 
 namespace {
+
+std::optional<bool> EvaluateExecCondition(const CFG::Graph& graph, uint32_t index, uint32_t capture, bool exec_zero,
+                                          uint32_t depth = 0) {
+	if (index >= graph.expressions.size() || depth > 64u) return std::nullopt;
+	const auto& expression = graph.expressions[index];
+	switch (expression.op) {
+		case CFG::ConditionExpression::Op::Constant: return expression.lhs != 0u;
+		case CFG::ConditionExpression::Op::Variable:
+			if (expression.lhs == capture) return exec_zero;
+			return std::nullopt;
+		case CFG::ConditionExpression::Op::Native:
+			if (expression.lhs == static_cast<uint32_t>(CFG::BranchCondition::ExecZero)) return exec_zero;
+			if (expression.lhs == static_cast<uint32_t>(CFG::BranchCondition::ExecNonZero)) return !exec_zero;
+			return std::nullopt;
+		case CFG::ConditionExpression::Op::Not: {
+			const auto value = EvaluateExecCondition(graph, expression.lhs, capture, exec_zero, depth + 1u);
+			return value ? std::optional<bool>(!*value) : std::nullopt;
+		}
+		case CFG::ConditionExpression::Op::Or: {
+			const auto a = EvaluateExecCondition(graph, expression.lhs, capture, exec_zero, depth + 1u);
+			const auto b = EvaluateExecCondition(graph, expression.rhs, capture, exec_zero, depth + 1u);
+			if ((a && *a) || (b && *b)) return true;
+			if (a && b) return false;
+			return std::nullopt;
+		}
+	}
+	return std::nullopt;
+}
+
+bool CollectVariables(const CFG::Graph& graph, uint32_t index, std::unordered_set<uint32_t>& variables, uint32_t depth = 0) {
+	if (index >= graph.expressions.size() || depth > 64u) return false;
+	const auto& expression = graph.expressions[index];
+	switch (expression.op) {
+		case CFG::ConditionExpression::Op::Variable: variables.insert(expression.lhs); return true;
+		case CFG::ConditionExpression::Op::Not: return CollectVariables(graph, expression.lhs, variables, depth + 1u);
+		case CFG::ConditionExpression::Op::Or:
+			return CollectVariables(graph, expression.lhs, variables, depth + 1u) &&
+			       CollectVariables(graph, expression.rhs, variables, depth + 1u);
+		default: return true;
+	}
+}
+
+struct LaneBlocks {
+	std::unordered_set<uint32_t> headers;
+	std::unordered_set<uint32_t> regions;
+};
+
+LaneBlocks FindStructuredLaneBranches(const Decoder::Program& decoded, const CFG::Graph& cfg, uint32_t wave_size) {
+	LaneBlocks result;
+	const auto native   = CFG::BuildGraph(decoded);
+	const auto branches = FindLaneBranches(decoded, native, wave_size);
+	if (branches.empty()) return result;
+	std::unordered_map<uint32_t, const CFG::BasicBlock*>               by_id;
+	std::map<std::pair<uint32_t, uint32_t>, std::vector<const CFG::BasicBlock*>> by_range;
+	std::unordered_map<uint32_t, std::unordered_set<uint32_t>>         reads;
+	std::unordered_set<uint32_t>                                       unknown_reads;
+	for (const auto& block: cfg.blocks) {
+		by_id[block.id] = &block;
+		if (block.inst_begin != block.inst_end) by_range[{block.inst_begin, block.inst_end}].push_back(&block);
+		auto& used  = reads[block.id];
+		bool  known = true;
+		for (const auto& assignment: block.assignments) known = CollectVariables(cfg, assignment.expression, used) && known;
+		if (block.terminator.expression != UINT32_MAX) known = CollectVariables(cfg, block.terminator.expression, used) && known;
+		if (!known) unknown_reads.insert(block.id);
+	}
+	const auto single = [&](uint32_t begin, uint32_t end) -> const CFG::BasicBlock* {
+		const auto found = by_range.find({begin, end});
+		return found != by_range.end() && found->second.size() == 1u ? found->second[0] : nullptr;
+	};
+	for (const auto& branch: branches) {
+		const auto* header = single(branch.header_begin, branch.header_end);
+		if (header == nullptr || branch.region.empty() || branch.region[0].first == branch.region[0].second) continue;
+		const auto* entry = single(branch.region[0].first, branch.region[0].second);
+		if (entry == nullptr) continue;
+		const auto& term = header->terminator;
+		if (term.kind != CFG::TerminatorKind::ConditionalBranch || term.merge_block == UINT32_MAX ||
+		    entry->predecessors.size() != 1u || entry->predecessors[0] != header->id || entry->id == term.merge_block)
+			continue;
+		const bool region_true = term.true_block == entry->id;
+		if (!region_true && term.false_block != entry->id) continue;
+		if ((region_true ? term.false_block : term.true_block) != term.merge_block) continue;
+		uint32_t captures = 0;
+		uint32_t capture  = UINT32_MAX;
+		for (const auto& assignment: header->assignments) {
+			const auto& expression = cfg.expressions.at(assignment.expression);
+			if (expression.op != CFG::ConditionExpression::Op::Native) continue;
+			captures++;
+			if (expression.lhs == static_cast<uint32_t>(CFG::BranchCondition::ExecZero)) capture = assignment.variable;
+		}
+		std::optional<bool> when_active;
+		std::optional<bool> when_empty;
+		if (term.expression == UINT32_MAX) {
+			if (captures != 0u || term.condition != CFG::BranchCondition::ExecZero) continue;
+			when_active = false;
+			when_empty  = true;
+		} else {
+			if (captures != 1u || capture == UINT32_MAX) continue;
+			when_active = EvaluateExecCondition(cfg, term.expression, capture, false);
+			when_empty  = EvaluateExecCondition(cfg, term.expression, capture, true);
+		}
+		if (!when_active || !when_empty || *when_active == *when_empty || *when_active != region_true) continue;
+		std::vector<uint32_t>        members {entry->id};
+		std::unordered_set<uint32_t> inside {entry->id};
+		bool                         valid = true;
+		for (size_t k = 0; k < members.size() && valid; ++k) {
+			const auto* block = by_id.at(members[k]);
+			if (block->successors.empty()) valid = false;
+			for (const auto s: block->successors) {
+				if (s == term.merge_block) continue;
+				if (s == header->id || !by_id.contains(s)) valid = false;
+				if (inside.insert(s).second) members.push_back(s);
+			}
+		}
+		std::set<std::pair<uint32_t, uint32_t>> expected;
+		for (const auto& range: branch.region) {
+			if (range.first != range.second) expected.insert(range);
+		}
+		std::set<std::pair<uint32_t, uint32_t>> covered;
+		std::unordered_set<uint32_t>            assigned;
+		for (const auto id: members) {
+			const auto* block = by_id.at(id);
+			for (const auto pred: block->predecessors) {
+				valid = valid && (inside.contains(pred) || (id == entry->id && pred == header->id));
+			}
+			if (block->inst_begin != block->inst_end) {
+				const std::pair range {block->inst_begin, block->inst_end};
+				valid = valid && expected.contains(range) && single(range.first, range.second) == block;
+				covered.insert(range);
+			}
+			for (const auto& assignment: block->assignments) assigned.insert(assignment.variable);
+		}
+		if (!valid || covered != expected) continue;
+		if (capture != UINT32_MAX) assigned.insert(capture);
+		const auto reads_assigned = [&](const std::unordered_set<uint32_t>& used, uint32_t allowed) {
+			return std::ranges::any_of(used, [&](uint32_t variable) { return variable != allowed && assigned.contains(variable); });
+		};
+		for (const auto& block: cfg.blocks) {
+			if (!valid) break;
+			if (inside.contains(block.id)) {
+				valid = capture == UINT32_MAX || (!unknown_reads.contains(block.id) && !reads.at(block.id).contains(capture));
+				continue;
+			}
+			if (&block == header) {
+				std::unordered_set<uint32_t> assignment_reads;
+				std::unordered_set<uint32_t> terminator_reads;
+				bool                         known = true;
+				for (const auto& assignment: block.assignments) {
+					known = CollectVariables(cfg, assignment.expression, assignment_reads) && known;
+				}
+				if (block.terminator.expression != UINT32_MAX) {
+					known = CollectVariables(cfg, block.terminator.expression, terminator_reads) && known;
+				}
+				valid = known && !reads_assigned(assignment_reads, UINT32_MAX) && !reads_assigned(terminator_reads, capture);
+				continue;
+			}
+			valid = !unknown_reads.contains(block.id) && !reads_assigned(reads.at(block.id), UINT32_MAX);
+		}
+		if (!valid) continue;
+		result.headers.insert(header->id);
+		result.regions.insert(entry->id);
+	}
+	return result;
+}
 
 bool IsCodeTableLoad(const CFG::Graph& cfg, uint32_t pc) {
 	return std::ranges::find(cfg.code_table_load_pcs, pc) != cfg.code_table_load_pcs.end();
@@ -1478,10 +1649,15 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	}
 	const bool flush_f32_inputs = options.stage == ShaderType::Compute &&
 	                              (options.input_info.compute->float_mode & 0x10u) == 0;
+	const auto lane_blocks = options.stage == ShaderType::Compute && options.wave_size == 32u && std::getenv("KYTY_LANE_BRANCHES_OFF") == nullptr
+	                             ? FindStructuredLaneBranches(decoded, cfg, options.wave_size)
+	                             : LaneBlocks {};
 	for (const auto& cfg_block: cfg.blocks) {
 		auto*      block = blocks_by_id.at(cfg_block.id);
 		Translator translator(result, block, vector_limit, lane_spills, flush_f32_inputs,
 		                      options.stage == ShaderType::Compute);
+		if (lane_blocks.regions.contains(cfg_block.id)) translator.AssumeExecActive();
+		translator.lane_branch = lane_blocks.headers.contains(cfg_block.id);
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			const auto& instruction = decoded.instructions[index];
 			if (IsCodeTableLoad(cfg, instruction.pc)) {

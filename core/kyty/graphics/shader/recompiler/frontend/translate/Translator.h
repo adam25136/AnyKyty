@@ -43,6 +43,8 @@ public:
 	                            uint32_t component_count, const ShaderBufferResource& resource);
 	void AddBranchCondition(const CFG::Graph& graph, const CFG::BasicBlock& source,
 	                        IR::Block& info);
+	void AssumeExecActive() { ir.SetExec(IR::U1(IR::Value(true))); }
+	bool lane_branch = false;
 
 private:
 	Decoder::Operand DestinationOperand(const Decoder::Instruction& inst);

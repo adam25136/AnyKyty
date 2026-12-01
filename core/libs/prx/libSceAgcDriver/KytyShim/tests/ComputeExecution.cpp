@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <span>
@@ -2085,13 +2086,170 @@ OpcodeProgram VectorVop2SdwaRemainingTwins() {
 	return test;
 }
 
+OpcodeProgram VectorSaveExecRegion() {
+	constexpr uint32_t Lanes  = 32u;
+	constexpr uint32_t Active = 13u;
+	std::vector<uint32_t> code;
+	AppendVMovLiteral(code, 1, 100u);
+	AppendVMovLiteral(code, 2, 200u);
+	code.push_back(EncodeVopc(0xc4u, InlineU32(Active), 0));
+	code.push_back(EncodeSop1(0x3cu, 20, 106));
+	code.push_back(0xbf880002u);
+	code.push_back(EncodeVop2(0x25u, 1, Vgpr(0), 1));
+	code.push_back(EncodeVop1(0x01u, 2, Vgpr(0)));
+	code.push_back(EncodeSop2(0x10u, 126, 126, 20));
+	code.push_back(EncodeVop2(0x1au, 31, InlineU32(2), 0));
+	for (const auto [source, base]: {std::pair {1u, 0u}, std::pair {2u, Lanes}}) {
+		code.push_back(0xe0701000u | (base * sizeof(uint32_t)));
+		code.push_back(0x80030000u | (source << 8u) | 31u);
+	}
+	OpcodeProgram test {.name = "VectorSaveExecRegion"};
+	test.code = std::move(code);
+	for (uint32_t lane = 0; lane < Lanes; ++lane) test.expected.push_back(lane < Active ? 100u + lane : 100u);
+	for (uint32_t lane = 0; lane < Lanes; ++lane) test.expected.push_back(lane < Active ? lane : 200u);
+	test.threads   = Lanes;
+	test.wave_size = 32;
+	return test;
+}
+
+void PatchBranch(std::vector<uint32_t>& code, size_t branch) {
+	code[branch] |= static_cast<uint32_t>(code.size() - branch - 1u) & 0xffffu;
+}
+
+void AppendLaneStores(std::vector<uint32_t>& code, std::initializer_list<uint32_t> sources) {
+	code.push_back(EncodeVop2(0x1au, 31, InlineU32(2), 0));
+	uint32_t base = 0;
+	for (const auto source: sources) {
+		code.push_back(0xe0701000u | (base * sizeof(uint32_t)));
+		code.push_back(0x80030000u | (source << 8u) | 31u);
+		base += 32u;
+	}
+}
+
+OpcodeProgram VectorSaveExecNestedRegion() {
+	constexpr uint32_t Lanes = 32u;
+	std::vector<uint32_t> code;
+	AppendVMovLiteral(code, 1, 100u);
+	AppendVMovLiteral(code, 2, 200u);
+	AppendVMovLiteral(code, 3, 300u);
+	AppendVMovLiteral(code, 4, 400u);
+	code.push_back(EncodeVopc(0xc1u, InlineU32(5), 0));
+	code.push_back(EncodeSop1(0x3cu, 20, 106));
+	const auto outer = code.size();
+	code.push_back(0xbf880000u);
+	code.push_back(EncodeVop2(0x25u, 1, Vgpr(0), 1));
+	code.push_back(EncodeVop1(0x02u, 22, Vgpr(0)));
+	code.push_back(EncodeSMovB32(23, 126));
+	code.push_back(EncodeSop1(0x0fu, 24, 23));
+	code.push_back(EncodeVop1(0x01u, 3, 22));
+	code.push_back(EncodeVop2(0x25u, 3, 24, 3));
+	code.push_back(EncodeVop2(0x1bu, 5, InlineU32(1), 0));
+	code.push_back(EncodeVopc(0xc2u, InlineU32(1), 5));
+	code.push_back(EncodeSop1(0x3cu, 21, 106));
+	const auto inner = code.size();
+	code.push_back(0xbf880000u);
+	code.push_back(EncodeVop1(0x01u, 2, Vgpr(0)));
+	PatchBranch(code, inner);
+	code.push_back(EncodeSop2(0x10u, 126, 126, 21));
+	code.push_back(EncodeVop2(0x25u, 4, InlineU32(1), 4));
+	PatchBranch(code, outer);
+	code.push_back(EncodeSop2(0x10u, 126, 126, 20));
+	AppendLaneStores(code, {1u, 2u, 3u, 4u});
+	OpcodeProgram test {.name = "VectorSaveExecNestedRegion"};
+	test.code = std::move(code);
+	for (uint32_t lane = 0; lane < Lanes; ++lane) test.expected.push_back(lane > 5u ? 100u + lane : 100u);
+	for (uint32_t lane = 0; lane < Lanes; ++lane) test.expected.push_back(lane > 5u && (lane & 1u) != 0u ? lane : 200u);
+	for (uint32_t lane = 0; lane < Lanes; ++lane) test.expected.push_back(lane > 5u ? 6u + (Lanes - 6u) : 300u);
+	for (uint32_t lane = 0; lane < Lanes; ++lane) test.expected.push_back(lane > 5u ? 401u : 400u);
+	test.threads   = Lanes;
+	test.wave_size = 32;
+	return test;
+}
+
+OpcodeProgram VectorSaveExecIfElse() {
+	constexpr uint32_t Lanes = 32u;
+	constexpr uint32_t Split = 20u;
+	std::vector<uint32_t> code;
+	AppendVMovLiteral(code, 1, 100u);
+	AppendVMovLiteral(code, 2, 200u);
+	code.push_back(EncodeVopc(0xc4u, InlineU32(Split), 0));
+	code.push_back(EncodeSop1(0x3cu, 20, 106));
+	code.push_back(EncodeSop2(0x12u, 20, 126, 20));
+	const auto then = code.size();
+	code.push_back(0xbf880000u);
+	code.push_back(EncodeVop2(0x25u, 1, Vgpr(0), 1));
+	PatchBranch(code, then);
+	code.push_back(EncodeSop1(0x3du, 20, 20));
+	code.push_back(EncodeSop2(0x12u, 126, 126, 20));
+	const auto otherwise = code.size();
+	code.push_back(0xbf880000u);
+	code.push_back(EncodeVop1(0x01u, 2, Vgpr(0)));
+	PatchBranch(code, otherwise);
+	code.push_back(EncodeSop2(0x10u, 126, 126, 20));
+	AppendLaneStores(code, {1u, 2u});
+	OpcodeProgram test {.name = "VectorSaveExecIfElse"};
+	test.code = std::move(code);
+	for (uint32_t lane = 0; lane < Lanes; ++lane) test.expected.push_back(lane < Split ? 100u + lane : 100u);
+	for (uint32_t lane = 0; lane < Lanes; ++lane) test.expected.push_back(lane < Split ? 200u : lane);
+	test.threads   = Lanes;
+	test.wave_size = 32;
+	return test;
+}
+
+OpcodeProgram VectorSaveExecRegionWidensExec() {
+	constexpr uint32_t Lanes = 32u;
+	std::vector<uint32_t> code;
+	AppendVMovLiteral(code, 1, 100u);
+	code.push_back(EncodeVopc(0xc4u, InlineU32(4), 0));
+	code.push_back(EncodeSop1(0x3cu, 20, 106));
+	const auto skip = code.size();
+	code.push_back(0xbf880000u);
+	code.push_back(EncodeSMovB32(21, 126));
+	code.push_back(EncodeSMovB32(126, 193));
+	code.push_back(EncodeVop2(0x25u, 1, Vgpr(0), 1));
+	code.push_back(EncodeSMovB32(126, 21));
+	PatchBranch(code, skip);
+	code.push_back(EncodeSop2(0x10u, 126, 126, 20));
+	AppendLaneStores(code, {1u});
+	OpcodeProgram test {.name = "VectorSaveExecRegionWidensExec"};
+	test.code = std::move(code);
+	for (uint32_t lane = 0; lane < Lanes; ++lane) test.expected.push_back(100u + lane);
+	test.threads   = Lanes;
+	test.wave_size = 32;
+	return test;
+}
+
+OpcodeProgram VectorSaveExecRegionScalarLiveOut() {
+	constexpr uint32_t Lanes = 32u;
+	std::vector<uint32_t> code;
+	code.push_back(EncodeSMovB32(22, InlineU32(7)));
+	code.push_back(EncodeVopc(0xc4u, InlineU32(4), 0));
+	code.push_back(EncodeSop1(0x3cu, 20, 106));
+	const auto skip = code.size();
+	code.push_back(0xbf880000u);
+	code.push_back(EncodeVop1(0x02u, 22, Vgpr(0)));
+	PatchBranch(code, skip);
+	code.push_back(EncodeSop2(0x10u, 126, 126, 20));
+	code.push_back(EncodeVop1(0x01u, 1, 22));
+	AppendLaneStores(code, {1u});
+	OpcodeProgram test {.name = "VectorSaveExecRegionScalarLiveOut"};
+	test.code = std::move(code);
+	test.expected.assign(Lanes, 0u);
+	test.threads   = Lanes;
+	test.wave_size = 32;
+	return test;
+}
+
 }
 
 void PortedOpcodeValues(const Gpu& gpu) {
 	using namespace PortedOpcodeCases;
 	for (const auto make: {ScalarSaveExecRemainingTwins, ScalarBfeI64, ScalarConditionalMoveB32,
 	                       ScalarConditionalMoveImm32, VectorVopcCmpxConstAndU16RemainingTwins,
-	                       VectorVop1SdwaRemainingTwins, VectorVop2SdwaRemainingTwins}) {
+	                       VectorVop1SdwaRemainingTwins, VectorVop2SdwaRemainingTwins,
+	                       VectorSaveExecRegion,
+                       VectorSaveExecNestedRegion, VectorSaveExecIfElse, VectorSaveExecRegionWidensExec,
+                       VectorSaveExecRegionScalarLiveOut}) {
 		auto test = make();
 		test.code.push_back(0xbf810000u);
 		alignas(256) std::array<uint32_t, 128> output;

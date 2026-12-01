@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::Frontend {
@@ -36,5 +37,13 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
                              const TranslateOptions& options);
 
 bool IsWaveLaneLocal(const Decoder::Program& program, std::string* reason = nullptr);
+
+struct LaneBranch {
+	uint32_t                                   header_begin = 0;
+	uint32_t                                   header_end   = 0;
+	std::vector<std::pair<uint32_t, uint32_t>> region;
+};
+
+std::vector<LaneBranch> FindLaneBranches(const Decoder::Program& program, const CFG::Graph& cfg, uint32_t wave_size);
 
 }

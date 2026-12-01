@@ -330,6 +330,10 @@ public:
 		return WaveBranches(out, reached, reason);
 	}
 
+	static const Operand* SourceOperand(const Instruction& inst, uint32_t index) { return Source(inst, index); }
+	static void Uses(const Instruction& inst, Scalars& uses, uint32_t mask) { ScalarUses(inst, uses, mask); }
+	static void Defs(const Instruction& inst, bool sure, Scalars& defs, uint32_t mask) { ScalarDefs(inst, sure, defs, mask); }
+
 private:
 	static bool Refuse(std::string* reason, std::string_view why) {
 		if (reason != nullptr) *reason = why;
@@ -362,7 +366,7 @@ private:
 		}
 	}
 
-	static uint32_t SourceWidth(const Instruction& inst, uint32_t s) {
+	static uint32_t SourceWidth(const Instruction& inst, uint32_t s, uint32_t mask = 2) {
 		switch (inst.family) {
 			case Family::SMEM: return s == 0 ? (magic_enum::enum_name(inst.opcode).starts_with("S_BUFFER_") ? 4u : 2u) : 1u;
 			case Family::MUBUF:
@@ -374,7 +378,7 @@ private:
 				return s == 1 ? (inst.image_r128 ? 4u : 8u) : s == 2 ? (sampler ? 4u : 0u) : 1u;
 			}
 			case Family::FLAT: return 2u;
-			default: return static_cast<int>(s) == LaneSelectSource(inst) ? std::max(2u, OperandDwords(inst)) : OperandDwords(inst);
+			default: return static_cast<int>(s) == LaneSelectSource(inst) ? std::max(mask, OperandDwords(inst)) : OperandDwords(inst);
 		}
 	}
 
@@ -709,7 +713,7 @@ private:
 		return nullptr;
 	}
 
-	static void ScalarUses(const Instruction& inst, Scalars& uses) {
+	static void ScalarUses(const Instruction& inst, Scalars& uses, uint32_t mask = 2) {
 		const auto add = [&](int reg, uint32_t count) {
 			for (uint32_t k = 0; reg >= 0 && k < count && reg + static_cast<int>(k) < 128; ++k)
 				uses.set(static_cast<size_t>(reg) + k);
@@ -717,15 +721,15 @@ private:
 		for (uint32_t s = 0; s < 4; ++s) {
 			const auto& source = *Source(inst, s);
 			if (source.kind == OperandKind::Scc) uses.set(Scc);
-			add(ScalarIndex(source), SourceWidth(inst, s));
+			add(ScalarIndex(source), SourceWidth(inst, s, mask));
 		}
 		if (ReadsScc(inst.opcode)) uses.set(Scc);
 		if (inst.opcode == Opcode::S_CBRANCH_VCCZ || inst.opcode == Opcode::S_CBRANCH_VCCNZ ||
 		    (inst.opcode == Opcode::V_CNDMASK_B32 && inst.family == Family::VOP2))
-			add(VccLo, 2);
+			add(VccLo, mask);
 	}
 
-	static void ScalarDefs(const Instruction& inst, bool sure, Scalars& defs) {
+	static void ScalarDefs(const Instruction& inst, bool sure, Scalars& defs, uint32_t mask = 2) {
 		const auto add = [&](const Operand& operand, uint32_t count) {
 			const auto reg = ScalarIndex(operand);
 			for (uint32_t k = 0; reg >= 0 && k < count && reg + static_cast<int>(k) < 128; ++k)
@@ -746,14 +750,14 @@ private:
 				break;
 			}
 			case Family::SMEM: add(inst.dst, std::max(inst.data_dwords, 1u)); break;
-			case Family::VOPC: add(inst.dst, 2); break;
+			case Family::VOPC: add(inst.dst, mask); break;
 			case Family::VOP1:
 			case Family::VOP2:
 			case Family::VOP3:
 			case Family::VOP3P:
 				if (inst.opcode == Opcode::V_READFIRSTLANE_B32 || inst.opcode == Opcode::V_READLANE_B32) add(inst.dst, 1);
-				else if (inst.dst.kind != OperandKind::Vgpr) add(inst.dst, 2);
-				if (inst.dst2.kind != OperandKind::Unknown && inst.dst2.kind != OperandKind::Null) add(inst.dst2, 2);
+				else if (inst.dst.kind != OperandKind::Vgpr) add(inst.dst, mask);
+				if (inst.dst2.kind != OperandKind::Unknown && inst.dst2.kind != OperandKind::Null) add(inst.dst2, mask);
 				break;
 			default: break;
 		}
@@ -1010,6 +1014,208 @@ private:
 bool IsWaveLaneLocal(const Decoder::Program& program, std::string* reason) {
 	const auto cfg = CFG::BuildGraph(program);
 	return Analysis(program, cfg).Run(reason);
+}
+
+namespace {
+
+bool ImplicitDerivative(const Instruction& inst) {
+	if (inst.opcode == Opcode::IMAGE_GET_LOD) return true;
+	if (inst.opcode != Opcode::IMAGE_SAMPLE && inst.opcode != Opcode::IMAGE_GATHER4) return false;
+	constexpr uint32_t Explicit = Decoder::ImageSampleFlagLod | Decoder::ImageSampleFlagDerivative |
+	                              Decoder::ImageSampleFlagLevelZero | Decoder::ImageSampleFlagCd;
+	return (inst.image_sample_flags & Explicit) == 0u;
+}
+
+bool LaneRegionInstruction(const Instruction& inst) {
+	for (uint32_t s = 0; s < 4; ++s) {
+		const auto& source = *Analysis::SourceOperand(inst, s);
+		if (source.dpp || source.dpp8) return false;
+	}
+	if (inst.dst.dpp || inst.dst.dpp8 || inst.gds || ImplicitDerivative(inst)) return false;
+	switch (inst.opcode) {
+		case Opcode::S_BRANCH:
+		case Opcode::S_CBRANCH_SCC0:
+		case Opcode::S_CBRANCH_SCC1:
+		case Opcode::S_CBRANCH_VCCZ:
+		case Opcode::S_CBRANCH_VCCNZ:
+		case Opcode::S_CBRANCH_EXECZ:
+		case Opcode::S_CBRANCH_EXECNZ: return true;
+		default: break;
+	}
+	const auto name = magic_enum::enum_name(inst.opcode);
+	constexpr std::string_view Refused[] = {
+	    "S_BARRIER",     "S_SENDMSG",   "S_ENDPGM",     "S_SETPC",      "S_SWAPPC",     "S_CALL",
+	    "S_TRAP",        "S_SETHALT",   "S_SETREG",     "S_DENORM",     "S_ROUND_MODE", "S_ICACHE",
+	    "S_CBRANCH",     "S_SUBVECTOR", "S_SET_GPR_IDX", "S_MOVREL",    "S_STORE",      "S_BUFFER_STORE",
+	    "S_ATOMIC",      "S_BUFFER_ATOMIC", "S_SCRATCH", "V_READLANE",  "V_WRITELANE",  "V_PERMLANE",
+	    "V_MOVREL",      "V_INTERP",    "DS_SWIZZLE",   "DS_PERMUTE",   "DS_BPERMUTE",  "DS_GWS",
+	    "DS_ORDERED",    "DS_APPEND",   "DS_CONSUME",   "EXP",          "UNKNOWN",      "UNSUPPORTED"};
+	for (const auto prefix: Refused) {
+		if (name.starts_with(prefix)) return false;
+	}
+	return true;
+}
+
+bool WithinEntry(const Operand& operand, const Scalars& within) {
+	if (operand.kind == OperandKind::IntegerInlineConstant) return operand.value == 0u;
+	const auto reg = ScalarIndex(operand);
+	return reg >= 0 && within.test(static_cast<size_t>(reg));
+}
+
+bool KeepExecWithinEntry(const Instruction& inst, Scalars& within) {
+	Scalars written;
+	Analysis::Defs(inst, false, written, 1);
+	if (written.none()) return true;
+	if (written.test(ExecHi)) return false;
+	const bool a    = WithinEntry(inst.src0, within);
+	const bool b    = WithinEntry(inst.src1, within);
+	const bool exec = within.test(ExecLo);
+	bool       dst  = false;
+	bool       next = false;
+	bool       save = true;
+	switch (inst.opcode) {
+		case Opcode::S_AND_SAVEEXEC_B32: dst = exec; next = exec || a; break;
+		case Opcode::S_ANDN1_SAVEEXEC_B32: dst = exec; next = exec; break;
+		case Opcode::S_OR_SAVEEXEC_B32:
+		case Opcode::S_XOR_SAVEEXEC_B32: dst = exec; next = exec && a; break;
+		case Opcode::S_ANDN2_SAVEEXEC_B32: dst = exec; next = a; break;
+		default: save = false; break;
+	}
+	if (!save) {
+		switch (inst.opcode) {
+			case Opcode::S_MOV_B32: dst = a; break;
+			case Opcode::S_CMOV_B32: dst = a && WithinEntry(inst.dst, within); break;
+			case Opcode::S_CSELECT_B32:
+			case Opcode::S_OR_B32:
+			case Opcode::S_XOR_B32: dst = a && b; break;
+			case Opcode::S_AND_B32: dst = a || b; break;
+			case Opcode::S_ANDN2_B32: dst = a; break;
+			default: dst = IsCompare(inst) && exec; break;
+		}
+		next = dst;
+	}
+	if (written.test(ExecLo) && !next) return false;
+	const auto target = ScalarIndex(inst.dst);
+	within &= ~written;
+	if (dst && target >= 0 && target != ExecLo && written.test(static_cast<size_t>(target)) &&
+	    (target + 1 >= 128 || !written.test(static_cast<size_t>(target) + 1u)))
+		within.set(static_cast<size_t>(target));
+	if (written.test(ExecLo)) within.set(ExecLo);
+	return true;
+}
+
+}
+
+std::vector<LaneBranch> FindLaneBranches(const Decoder::Program& program, const CFG::Graph& cfg, uint32_t wave_size) {
+	std::vector<LaneBranch> found;
+	const auto&             blocks = cfg.blocks;
+	if (wave_size != 32u || blocks.empty() || cfg.irreducible || cfg.unsupported) return found;
+	std::unordered_map<uint32_t, size_t> index_of;
+	for (size_t i = 0; i < blocks.size(); ++i) index_of[blocks[i].id] = i;
+	const size_t                         count = blocks.size();
+	std::vector<std::vector<size_t>>     successors(count);
+	std::vector<std::vector<size_t>>     predecessors(count);
+	for (size_t b = 0; b < count; ++b) {
+		for (const auto id: blocks[b].successors) {
+			if (const auto target = index_of.find(id); target != index_of.end()) {
+				successors[b].push_back(target->second);
+				predecessors[target->second].push_back(b);
+			}
+		}
+	}
+	std::vector<Scalars> use(count), def(count), live_in(count);
+	for (size_t b = 0; b < count; ++b) {
+		for (auto i = blocks[b].inst_begin; i < blocks[b].inst_end; ++i) {
+			Scalars reads, writes;
+			Analysis::Uses(program.instructions[i], reads, 1);
+			Analysis::Defs(program.instructions[i], true, writes, 1);
+			use[b] |= reads & ~def[b];
+			def[b] |= writes;
+		}
+	}
+	for (bool changed = true; changed;) {
+		changed = false;
+		for (size_t b = count; b-- > 0;) {
+			Scalars out_live;
+			for (const auto s: successors[b]) out_live |= live_in[s];
+			const auto in = use[b] | (out_live & ~def[b]);
+			if (in != live_in[b]) {
+				live_in[b] = in;
+				changed    = true;
+			}
+		}
+	}
+	std::vector<char>    inside(count, 0);
+	std::vector<Scalars> within_out(count);
+	for (size_t p = 0; p < count; ++p) {
+		const auto& header     = blocks[p];
+		const auto& terminator = header.terminator;
+		if (terminator.kind != CFG::TerminatorKind::ConditionalBranch ||
+		    terminator.condition != CFG::BranchCondition::ExecZero || header.inst_end == header.inst_begin ||
+		    program.instructions[header.inst_end - 1].opcode != Opcode::S_CBRANCH_EXECZ)
+			continue;
+		const auto region = index_of.find(terminator.false_block);
+		const auto merge  = index_of.find(terminator.true_block);
+		if (region == index_of.end() || merge == index_of.end() || region->second == merge->second) continue;
+		const auto entry = region->second;
+		const auto exit  = merge->second;
+		if (predecessors[entry].size() != 1u || predecessors[entry][0] != p) continue;
+		std::vector<size_t> members {entry};
+		std::ranges::fill(inside, 0);
+		inside[entry] = 1;
+		bool valid    = true;
+		for (size_t k = 0; k < members.size() && valid; ++k) {
+			if (successors[members[k]].empty()) valid = false;
+			for (const auto s: successors[members[k]]) {
+				if (s == exit) continue;
+				if (s == p) valid = false;
+				if (inside[s] == 0) {
+					inside[s] = 1;
+					members.push_back(s);
+				}
+			}
+		}
+		for (const auto b: members) {
+			for (const auto q: predecessors[b]) valid = valid && (inside[q] != 0 || (b == entry && q == p));
+		}
+		Scalars written;
+		for (const auto b: members) {
+			for (auto i = blocks[b].inst_begin; i < blocks[b].inst_end && valid; ++i) {
+				valid = LaneRegionInstruction(program.instructions[i]);
+				Analysis::Defs(program.instructions[i], false, written, 1);
+			}
+		}
+		written.reset(ExecLo);
+		written.reset(ExecHi);
+		if (!valid || (written & live_in[exit]).any()) continue;
+		for (const auto b: members) within_out[b].set();
+		std::deque<size_t> work(members.begin(), members.end());
+		while (!work.empty() && valid) {
+			const auto b = work.front();
+			work.pop_front();
+			Scalars within;
+			if (b == entry) {
+				within.set(ExecLo);
+			} else {
+				within.set();
+				for (const auto q: predecessors[b]) within &= within_out[q];
+			}
+			for (auto i = blocks[b].inst_begin; i < blocks[b].inst_end && valid; ++i) {
+				valid = KeepExecWithinEntry(program.instructions[i], within);
+			}
+			if (valid && within != within_out[b]) {
+				within_out[b] = within;
+				for (const auto s: successors[b]) {
+					if (inside[s] != 0) work.push_back(s);
+				}
+			}
+		}
+		if (!valid) continue;
+		LaneBranch branch {header.inst_begin, header.inst_end, {}};
+		for (const auto b: members) branch.region.emplace_back(blocks[b].inst_begin, blocks[b].inst_end);
+		found.push_back(std::move(branch));
+	}
+	return found;
 }
 
 }
