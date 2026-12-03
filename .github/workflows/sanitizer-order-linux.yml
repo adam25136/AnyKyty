@@ -1,0 +1,14 @@
+name: sanitizer-order-linux
+on:
+  push:
+    branches: [ci/sanitizer-order-linux]
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - run: bash ci-check/run.sh
