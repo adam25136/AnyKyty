@@ -1,0 +1,30 @@
+name: helper-lanes-linux
+on:
+  push:
+    branches: ['ci/helper-lanes-linux']
+permissions:
+  contents: read
+jobs:
+  build-run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1 vulkan-tools cmake ninja-build gcc g++
+      - name: glslang 15.2.0 and Vulkan-Headers 1.4.335
+        run: |
+          git clone --depth 1 -b 15.2.0 https://github.com/KhronosGroup/glslang.git "$RUNNER_TEMP/glslang"
+          cmake -S "$RUNNER_TEMP/glslang" -B "$RUNNER_TEMP/glslang-build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF -DENABLE_GLSLANG_BINARIES=ON -DBUILD_EXTERNAL=OFF -DBUILD_SHARED_LIBS=OFF -DGLSLANG_ENABLE_INSTALL=OFF
+          ninja -C "$RUNNER_TEMP/glslang-build" glslang-standalone
+          git clone --depth 1 -b v1.4.335 https://github.com/KhronosGroup/Vulkan-Headers.git "$RUNNER_TEMP/vkh"
+      - name: Build
+        run: GLSLANG="$RUNNER_TEMP/glslang-build/StandAlone/glslang" CC=gcc VULKAN_HEADERS="$RUNNER_TEMP/vkh/include" sh probe/build.sh
+      - name: Run on lavapipe
+        working-directory: probe
+        run: |
+          export VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          vulkaninfo --summary | head -30
+          ./helper_lanes --rounds 1 --plain | tee plain.txt
+          python3 tables.py plain.txt | tail -60
+          ./helper_lanes --rounds 1 > ext.txt 2>&1; echo "extensions run exit $?"; head -8 ext.txt
