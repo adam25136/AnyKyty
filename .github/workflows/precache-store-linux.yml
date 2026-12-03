@@ -1,0 +1,14 @@
+name: precache-store-linux
+on:
+  push:
+    branches: [ci/precache-store-linux]
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - run: bash ci-precache-store/run.sh
