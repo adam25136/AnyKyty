@@ -420,9 +420,9 @@ typedef struct {
     int trials, first_slices, first_old, raced_trials, after_trials, warm_before;
     int flagged[2][SEEN_COUNT];
     int later[WHEN_COUNT][SEEN_COUNT];
-    int contradictions, flag_missing, mixed, mixed_prefix, stale_flagged, stale_after;
-    double stale_flagged_max_us, stale_after_max_us, mixed_new_fraction_sum;
-    uint64_t words_neither;
+    int contradictions, flag_missing, mixed, mixed_prefix, stale_flagged, stale_after, early_new, regressed_reads;
+    double stale_flagged_max_us, stale_after_max_us, mixed_new_fraction_sum, early_new_max_us;
+    uint64_t words_neither, regressed_words;
     uint64_t max_deviation_ns;
     double wait_us[MAX_TRIALS], write_us[MAX_TRIALS], anchor_us[MAX_TRIALS];
     double* read_us;
@@ -478,6 +478,7 @@ static void run_case(int reader, int kind, int cached, VkDeviceSize size, uint32
     uint32_t* next = (uint32_t*)malloc(size);
     uint32_t* prev = (uint32_t*)malloc(size);
     uint64_t* stamps = (uint64_t*)malloc(sizeof(uint64_t) * (slices + 3));
+    uint8_t* seen_new = (uint8_t*)malloc(words);
 
     const VkBufferUsageFlags shader_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     VkBuffer src = make_buffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | shader_usage, 1);
@@ -565,6 +566,7 @@ static void run_case(int reader, int kind, int cached, VkDeviceSize size, uint32
             const double write_begin = (double)t1 - margin, write_end = (double)t2 + margin;
             if (arm == ARM_WARM) s->warm_before += to_qpc(stamps[slices + 2], cal_gpu, cal_qpc) < write_begin;
             int raced = 0, all_after = 1;
+            memset(seen_new, 0, words);
             for (uint32_t slice = 0; slice < slices; slice++) {
                 const double start = to_qpc(stamps[slice], cal_gpu, cal_qpc);
                 const double end = to_qpc(slice + 1 == before ? stamps[slices + 1] : stamps[slice + 1], cal_gpu, cal_qpc);
@@ -589,7 +591,18 @@ static void run_case(int reader, int kind, int cached, VkDeviceSize size, uint32
                     s->first_old += seen == SEEN_OLD;
                     continue;
                 }
+                uint64_t regressed = 0;
+                for (size_t i = 0; i < words; i++) {
+                    if (o[i] == prev[i]) regressed += seen_new[i];
+                    else if (o[i] == next[i]) seen_new[i] = 1;
+                }
+                if (regressed) { s->regressed_reads++; s->regressed_words += regressed; }
                 const int when = end < write_begin ? WHEN_BEFORE : start > write_end ? WHEN_AFTER : WHEN_DURING;
+                if (when == WHEN_BEFORE && seen != SEEN_OLD) {
+                    const double early = ((double)t1 - end) * tick_us;
+                    s->early_new++;
+                    if (early > s->early_new_max_us) s->early_new_max_us = early;
+                }
                 raced |= when == WHEN_DURING;
                 all_after &= when == WHEN_AFTER;
                 s->later[when][seen]++;
@@ -646,6 +659,12 @@ static void run_case(int reader, int kind, int cached, VkDeviceSize size, uint32
         printf("    timestamp contradictions: %d; trials with a later read overlapping the write: %d, with every later read"
                " after it: %d, of %d\n",
                s->contradictions, s->raced_trials, s->after_trials, s->trials);
+        if (s->early_new)
+            printf("    reads placed before the write that held new words: %d, the earliest ending %.1f us before the write"
+                   " started\n",
+                   s->early_new, s->early_new_max_us);
+        printf("  regressed reads (an old word where an earlier later read of the trial had the new word): %d, words %llu\n",
+               s->regressed_reads, (unsigned long long)s->regressed_words);
         if (s->mixed)
             printf("  mixed reads: mean new fraction %.3f, new words a prefix in %d of %d\n", s->mixed_new_fraction_sum / s->mixed,
                    s->mixed_prefix, s->mixed);
@@ -688,6 +707,7 @@ static void run_case(int reader, int kind, int cached, VkDeviceSize size, uint32
     vkDestroyBuffer(device, src, NULL);
     vkFreeMemory(device, src_memory, NULL);
     free(stamps);
+    free(seen_new);
     for (int arm = 0; arm < ARM_COUNT; arm++) free(stats[arm].read_us);
     free(next);
     free(prev);
@@ -804,7 +824,9 @@ int main(int argc, char** argv) {
            " the deviation. A timestamp contradiction is a read placed before the write that holds new words or saw its"
            " flag, a WAIT read placed after it, or a GATE or SUBMIT AFTER read placed before it. Read times include the"
            " flag copy before each later read. One discarded warm-up trial per arm precedes each case, and every trial"
-           " clears the output slices first.\n");
+           " clears the output slices first. A barrier separates each read from the next, so a read that holds the old"
+           " word at a position where an earlier later read of the same trial returned the new word read stale data;"
+           " the regressed-read count uses neither clocks nor flags.\n");
     if (!use_flags) printf("--no-flags: the GPU skips the flag copies, so only the timestamps place the reads.\n");
     const struct { VkDeviceSize size; uint32_t slices, before; } cases[] = {
         {64 * KIB, 256, 64},
