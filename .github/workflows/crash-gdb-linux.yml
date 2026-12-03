@@ -1,0 +1,30 @@
+name: crash-gdb-linux
+on:
+  push:
+    branches: [ci/crash-gdb-linux]
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends gdb
+      - run: bash ci-crash-gdb/run.sh
+  container:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:bookworm', 'ubuntu:22.04']
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ matrix.image }}
+      options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
+    steps:
+      - run: apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends git ca-certificates gdb g++ python3
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" && bash ci-crash-gdb/run.sh
