@@ -235,6 +235,7 @@ private:
 	void RecordWaitPoint(uint64_t address, uint32_t bytes, uint64_t tick);
 	void SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>& probe);
 	bool WaitForLabelOnCpu(bool write_data = false);
+	bool RewindSkipsLabelDrain(const uint32_t* packet, uint32_t remaining_dw);
 	bool TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource source, bool repeat_word = false);
 	void ExecuteWriteData(uint32_t* dst, const uint32_t* src, uint32_t dw_num, bool write_one_address);
 	const void*         IndexAddress(uint32_t first_index) const;

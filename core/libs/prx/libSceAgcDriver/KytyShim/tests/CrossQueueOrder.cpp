@@ -47,6 +47,7 @@ constexpr std::uint64_t ClockObserved = Clocks + 8;
 constexpr std::uint64_t ClockFinished = Clocks + 16;
 constexpr std::uint64_t OwnLabel = Labels;
 constexpr std::uint64_t SharedLabel = Labels + 8;
+constexpr std::uint64_t TailLabel = Labels + 12;
 constexpr std::uint32_t Width = 64;
 constexpr std::uint32_t Height = 8;
 constexpr std::uint32_t Lanes = 32;
@@ -299,6 +300,62 @@ std::vector<Stream> labelDmaWrite() {
     dmaFill(follower.words, DmaLabel, Recycled);
     dispatch(follower.words, DmaLabel, Output, One);
     return {follower, leader};
+}
+
+void rewind(Words& words) {
+    append(words, 0x59, {0x80000000u});
+}
+
+Words rewindTail(std::uint32_t value) {
+    Words tail;
+    writeData(tail, TailLabel, value);
+    tail.resize(Lanes, 0x80000000u);
+    return tail;
+}
+
+Words rewindDispatchHead(std::uint64_t tail) {
+    Words words;
+    const auto replacement = rewindTail(Published);
+    for (std::size_t word = 0; word < replacement.size(); ++word) {
+        writeData(words, Middle + word * sizeof(std::uint32_t), replacement[word]);
+    }
+    dispatch(words, Input, Scratch, One);
+    releaseClock(words, ClockStart);
+    dispatch(words, Middle, tail, Heavy);
+    releaseValue(words, OwnLabel, 1u);
+    wait(words, OwnLabel, WaitEqual, 1u);
+    rewind(words);
+    return words;
+}
+
+std::vector<Stream> rewindGpuWrittenTail() {
+    Stream stream;
+    stream.words = rewindDispatchHead(Streams + rewindDispatchHead(0).size() * sizeof(std::uint32_t));
+    const auto original = rewindTail(Recycled);
+    stream.words.insert(stream.words.end(), original.begin(), original.end());
+    writeData(stream.words, OwnLabel + sizeof(std::uint32_t), Recycled);
+    return {stream};
+}
+
+Words rewindWritingHead(std::uint64_t tail) {
+    auto words = measuredWork(GraphicsQueue, Scratch).words;
+    releaseValue(words, OwnLabel, 1u);
+    Words replacement;
+    writeData(replacement, TailLabel, Published);
+    words.push_back(0xc0000000u | (static_cast<std::uint32_t>(replacement.size() + 2) << 16u) | (0x37u << 8u));
+    words.insert(words.end(), {1u << 8u, low(tail), high(tail)});
+    words.insert(words.end(), replacement.begin(), replacement.end());
+    wait(words, OwnLabel, WaitEqual, 1u);
+    rewind(words);
+    return words;
+}
+
+std::vector<Stream> rewindWrittenTail() {
+    Stream stream;
+    stream.words = rewindWritingHead(Streams + rewindWritingHead(0).size() * sizeof(std::uint32_t));
+    writeData(stream.words, TailLabel, Recycled);
+    writeData(stream.words, OwnLabel + sizeof(std::uint32_t), Recycled);
+    return {stream};
 }
 
 template <typename T, std::size_t Extent>
@@ -605,6 +662,28 @@ int main(int argc, char** argv) {
                 return result.output[0] == Recycled
                            ? Verdict{0, "the dispatch read the ordered DMA fill"}
                            : Verdict{1, "the dispatch read the old DMA destination"};
+            };
+        } else if (scenario == "rewind_written_tail") {
+            streams = rewindWrittenTail();
+            judge = [](const Replay& result) -> Verdict {
+                if (result.labels[1] != Recycled || result.labels[0] != 1u) {
+                    return {1, "the stream or its label did not finish"};
+                }
+                return result.labels[3] == Published
+                           ? Verdict{0, "the packets after the rewind were the ones the stream wrote"}
+                           : Verdict{1, "the packets after the rewind were read before the stream wrote them: label " +
+                                            hex(result.labels[3])};
+            };
+        } else if (scenario == "rewind_gpu_written_tail") {
+            streams = rewindGpuWrittenTail();
+            judge = [](const Replay& result) -> Verdict {
+                if (result.labels[1] != Recycled || result.labels[0] != 1u) {
+                    return {1, "the stream or its label did not finish"};
+                }
+                return result.labels[3] == Published
+                           ? Verdict{0, "the packets after the rewind were the ones the dispatch wrote"}
+                           : Verdict{1, "the packets after the rewind were read before the dispatch wrote them: label " +
+                                            hex(result.labels[3])};
             };
         } else {
             throw std::runtime_error("unknown scenario: " + std::string(scenario));

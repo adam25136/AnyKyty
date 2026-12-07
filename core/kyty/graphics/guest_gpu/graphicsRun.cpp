@@ -1564,6 +1564,31 @@ bool CommandProcessor::WaitForLabelOnCpu(bool write_data) {
 	return false;
 }
 
+bool CommandProcessor::RewindSkipsLabelDrain(const uint32_t* packet, uint32_t remaining_dw) {
+	if (m_pipeline == nullptr || remaining_dw < 2) return false;
+	if (m_label_write_sequence == 0 && m_label_dependency_tick == 0) return false;
+	auto tick = m_label_dependency_tick;
+	if (m_label_write_sequence != 0) {
+		if (m_label_write_recorded.load(std::memory_order_acquire) < m_label_write_sequence) return false;
+		tick = std::max(tick, m_label_write_tick.load(std::memory_order_relaxed));
+	}
+	auto& scheduler = GetScheduler();
+	if (scheduler.IsFree(tick) && !scheduler.PriorityOperationsPendingThrough(tick)) return false;
+	const auto address = reinterpret_cast<uint64_t>(packet + 1);
+	const auto bytes   = uint64_t {remaining_dw - 1} * sizeof(uint32_t);
+	auto&      buffers = m_renderer.GetBufferCache();
+	if (!GuestGpu::IsCommandProcessorThread() || m_pipeline->FindPendingWrite(address, bytes) != nullptr ||
+	    scheduler.HasPendingGuestOperations(address, bytes) ||
+	    (buffers.MayBeGpuModified(address, bytes) && buffers.IsRegionGpuModified(address, bytes)) ||
+	    m_renderer.GetTextureCache().IsRegionGpuModified(address, bytes) ||
+	    LibKernel::Memory::MayFaultOnGpuRead(address, bytes)) {
+		return false;
+	}
+	if ((std::atomic_ref<const uint32_t>(packet[1]).load(std::memory_order_acquire) & 0x80000000u) == 0) return false;
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::CpRewindNoDrain);
+	return true;
+}
+
 static bool HasWaitImage(TextureCache& textures, uint64_t address, uint32_t bytes) {
 	return textures.IsRegionRegistered(address, bytes);
 }
@@ -2969,9 +2994,12 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		}
 
 		switch (opcode) {
+			case Pm4::IT_REWIND:
+				if (RewindSkipsLabelDrain(packet, remaining_dw)) break;
+				if (!WaitForLabelOnCpu()) return;
+				break;
 			case Pm4::IT_MEM_SEMAPHORE:
 			case Pm4::IT_SET_PREDICATION:
-			case Pm4::IT_REWIND:
 			case Pm4::IT_CP_DMA:
 			case Pm4::IT_GET_LOD_STATS:
 				if (!WaitForLabelOnCpu()) return;
