@@ -337,15 +337,19 @@ std::vector<Stream> rewindGpuWrittenTail() {
     return {stream};
 }
 
+void writeWords(Words& words, std::uint64_t address, const Words& replacement) {
+    words.push_back(0xc0000000u | (static_cast<std::uint32_t>(replacement.size() + 2) << 16u) | (0x37u << 8u));
+    words.insert(words.end(), {1u << 8u, low(address), high(address)});
+    words.insert(words.end(), replacement.begin(), replacement.end());
+}
+
 Words rewindWritingHead(std::uint64_t tail) {
     auto words = measuredWork(GraphicsQueue, Scratch).words;
     releaseValue(words, OwnLabel, 1u);
+    wait(words, OwnLabel, WaitEqual, 1u);
     Words replacement;
     writeData(replacement, TailLabel, Published);
-    words.push_back(0xc0000000u | (static_cast<std::uint32_t>(replacement.size() + 2) << 16u) | (0x37u << 8u));
-    words.insert(words.end(), {1u << 8u, low(tail), high(tail)});
-    words.insert(words.end(), replacement.begin(), replacement.end());
-    wait(words, OwnLabel, WaitEqual, 1u);
+    writeWords(words, tail, replacement);
     rewind(words);
     return words;
 }
@@ -354,6 +358,34 @@ std::vector<Stream> rewindWrittenTail() {
     Stream stream;
     stream.words = rewindWritingHead(Streams + rewindWritingHead(0).size() * sizeof(std::uint32_t));
     writeData(stream.words, TailLabel, Recycled);
+    writeData(stream.words, OwnLabel + sizeof(std::uint32_t), Recycled);
+    return {stream};
+}
+
+std::vector<Stream> rewindWrittenIndirectBody() {
+    constexpr std::uint64_t First = Middle;
+    constexpr std::uint64_t Second = Middle + Lanes * 2u;
+    Words first;
+    writeData(first, SharedLabel, Published);
+    Words original;
+    writeData(original, TailLabel, Recycled);
+    Words replacement;
+    writeData(replacement, TailLabel, Published);
+    Stream stream;
+    for (std::size_t word = 0; word < first.size(); ++word) {
+        writeData(stream.words, First + word * sizeof(std::uint32_t), first[word]);
+    }
+    for (std::size_t word = 0; word < original.size(); ++word) {
+        writeData(stream.words, Second + word * sizeof(std::uint32_t), original[word]);
+    }
+    const auto work = measuredWork(GraphicsQueue, Scratch).words;
+    stream.words.insert(stream.words.end(), work.begin(), work.end());
+    releaseValue(stream.words, OwnLabel, 1u);
+    wait(stream.words, OwnLabel, WaitEqual, 1u);
+    writeWords(stream.words, Second, replacement);
+    rewind(stream.words);
+    append(stream.words, 0x3f, {low(First), high(First), static_cast<std::uint32_t>(first.size())});
+    append(stream.words, 0x3f, {low(Second), high(Second), static_cast<std::uint32_t>(original.size())});
     writeData(stream.words, OwnLabel + sizeof(std::uint32_t), Recycled);
     return {stream};
 }
@@ -672,6 +704,17 @@ int main(int argc, char** argv) {
                 return result.labels[3] == Published
                            ? Verdict{0, "the packets after the rewind were the ones the stream wrote"}
                            : Verdict{1, "the packets after the rewind were read before the stream wrote them: label " +
+                                            hex(result.labels[3])};
+            };
+        } else if (scenario == "rewind_written_indirect_body") {
+            streams = rewindWrittenIndirectBody();
+            judge = [](const Replay& result) -> Verdict {
+                if (result.labels[1] != Recycled || result.labels[0] != 1u || result.labels[2] != Published) {
+                    return {1, "the stream, its label or the first indirect buffer did not finish"};
+                }
+                return result.labels[3] == Published
+                           ? Verdict{0, "the second indirect buffer ran the packets the stream wrote"}
+                           : Verdict{1, "the second indirect buffer was read before the stream wrote it: label " +
                                             hex(result.labels[3])};
             };
         } else if (scenario == "rewind_gpu_written_tail") {

@@ -1542,10 +1542,14 @@ bool CommandProcessor::WaitForLabelOnCpu(bool write_data) {
 		m_label_write_sequence = 0;
 	}
 	const auto tick = m_label_dependency_tick;
-	if (tick == 0) return true;
+	if (tick == 0) {
+		m_rewind_fetch_sequence = 0;
+		return true;
+	}
 	auto& scheduler = GetScheduler();
 	if (scheduler.IsFree(tick) && !scheduler.PriorityOperationsPendingThrough(tick)) {
 		m_label_dependency_tick = 0;
+		m_rewind_fetch_sequence = 0;
 		return true;
 	}
 	if (tick == scheduler.CurrentTick() && m_label_flush_tick != tick) {
@@ -1564,8 +1568,8 @@ bool CommandProcessor::WaitForLabelOnCpu(bool write_data) {
 	return false;
 }
 
-bool CommandProcessor::RewindSkipsLabelDrain(const uint32_t* packet, uint32_t remaining_dw) {
-	if (m_pipeline == nullptr || remaining_dw < 2) return false;
+bool CommandProcessor::RewindSkipsLabelDrain(const Pm4Execution& execution, const uint32_t* packet) {
+	if (m_pipeline == nullptr || execution.m_buffer_stack.empty()) return false;
 	if (m_label_write_sequence == 0 && m_label_dependency_tick == 0) return false;
 	auto tick = m_label_dependency_tick;
 	if (m_label_write_sequence != 0) {
@@ -1574,17 +1578,23 @@ bool CommandProcessor::RewindSkipsLabelDrain(const uint32_t* packet, uint32_t re
 	}
 	auto& scheduler = GetScheduler();
 	if (scheduler.IsFree(tick) && !scheduler.PriorityOperationsPendingThrough(tick)) return false;
-	const auto address = reinterpret_cast<uint64_t>(packet + 1);
-	const auto bytes   = uint64_t {remaining_dw - 1} * sizeof(uint32_t);
-	auto&      buffers = m_renderer.GetBufferCache();
-	if (!GuestGpu::IsCommandProcessorThread() || m_pipeline->FindPendingWrite(address, bytes) != nullptr ||
-	    scheduler.HasPendingGuestOperations(address, bytes) ||
-	    (buffers.MayBeGpuModified(address, bytes) && buffers.IsRegionGpuModified(address, bytes)) ||
-	    m_renderer.GetTextureCache().IsRegionGpuModified(address, bytes) ||
-	    LibKernel::Memory::MayFaultOnGpuRead(address, bytes)) {
-		return false;
+	auto& buffers = m_renderer.GetBufferCache();
+	if (!GuestGpu::IsCommandProcessorThread() || buffers.IndirectWritesPending()) return false;
+	for (const auto& cursor : execution.m_buffer_stack) {
+		const auto* begin   = &cursor == &execution.m_buffer_stack.back() ? packet + 1 : cursor.commands.data() + cursor.offset_dw;
+		const auto  address = reinterpret_cast<uint64_t>(begin);
+		const auto  bytes   = static_cast<uint64_t>(cursor.commands.data() + cursor.commands.size() - begin) * sizeof(uint32_t);
+		if (bytes == 0) continue;
+		if (!GuestRange {address, bytes}.Valid() || m_pipeline->FindPendingWrite(address, bytes) != nullptr ||
+		    scheduler.HasPendingGuestOperations(address, bytes) ||
+		    (buffers.MayBeGpuModified(address, bytes) && buffers.IsRegionGpuModified(address, bytes)) ||
+		    m_renderer.GetTextureCache().IsRegionGpuModified(address, bytes)) {
+			return false;
+		}
 	}
 	if ((std::atomic_ref<const uint32_t>(packet[1]).load(std::memory_order_acquire) & 0x80000000u) == 0) return false;
+	m_rewind_fetch_sequence = m_pipeline->NextSequence() - 1;
+	m_pipeline->NoteOrderedSequence(m_rewind_fetch_sequence);
 	Common::FrameProfile::Count(Common::FrameProfile::Counter::CpRewindNoDrain);
 	return true;
 }
@@ -2752,7 +2762,7 @@ void CommandProcessor::ProcessIndirectBuffer(std::span<const uint32_t> commands,
 	EXIT_IF(g_current_execution == nullptr || !g_current_execution->m_next_buffer.commands.empty());
 	const auto address = reinterpret_cast<uint64_t>(commands.data());
 	const auto size = commands.size_bytes();
-	auto sequence = std::exchange(m_fetch_sync_sequence, 0);
+	auto sequence = std::max(std::exchange(m_fetch_sync_sequence, 0), m_rewind_fetch_sequence);
 	if (sequence != 0 && GuestRange {address, size}.Valid()) {
 		auto& buffers = m_renderer.GetBufferCache();
 		const bool command_processor = GuestGpu::IsCommandProcessorThread();
@@ -2995,7 +3005,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 
 		switch (opcode) {
 			case Pm4::IT_REWIND:
-				if (RewindSkipsLabelDrain(packet, remaining_dw)) break;
+				if (RewindSkipsLabelDrain(execution, packet)) break;
 				if (!WaitForLabelOnCpu()) return;
 				break;
 			case Pm4::IT_MEM_SEMAPHORE:
