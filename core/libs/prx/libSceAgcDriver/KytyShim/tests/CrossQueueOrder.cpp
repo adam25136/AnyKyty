@@ -390,6 +390,59 @@ std::vector<Stream> rewindWrittenIndirectBody() {
     return {stream};
 }
 
+void tableCopy(Words& words, std::uint64_t table, std::uint64_t to) {
+    const auto target = sharp(to);
+    append(words, 0x76, {0x20c, static_cast<std::uint32_t>(TableCopyCode >> 8u),
+                         static_cast<std::uint32_t>(TableCopyCode >> 40u)});
+    append(words, 0x76, {0x212, 0u});
+    append(words, 0x76, {0x213, 12u << 1u});
+    append(words, 0x76, {0x207, Lanes, 1u, 1u});
+    append(words, 0x76, {0x240, low(table), high(table)});
+    append(words, 0x76, {0x248, target[0], target[1], target[2], target[3]});
+    append(words, 0x15, {1u, 1u, 1u, 0x41u});
+}
+
+Words rewindPostWaitHead(std::uint64_t tail) {
+    constexpr std::uint64_t Table = SourceTable + sizeof(Sharp);
+    Words words;
+    const auto replacement = rewindTail(Published);
+    for (std::size_t word = 0; word < replacement.size(); ++word) {
+        writeData(words, Middle + word * sizeof(std::uint32_t), replacement[word]);
+    }
+    writeData(words, Table, low(Middle));
+    const auto work = measuredWork(GraphicsQueue, Scratch).words;
+    words.insert(words.end(), work.begin(), work.end());
+    releaseValue(words, OwnLabel, 1u);
+    wait(words, OwnLabel, WaitEqual, 1u);
+    tableCopy(words, Table, tail);
+    rewind(words);
+    return words;
+}
+
+std::vector<Stream> rewindPostWaitDispatch() {
+    Stream stream;
+    stream.words = rewindPostWaitHead(Streams + rewindPostWaitHead(0).size() * sizeof(std::uint32_t));
+    const auto original = rewindTail(Recycled);
+    stream.words.insert(stream.words.end(), original.begin(), original.end());
+    writeData(stream.words, OwnLabel + sizeof(std::uint32_t), Recycled);
+    return {stream};
+}
+
+std::vector<Stream> rewindPatchedNextSubmission() {
+    Stream patcher;
+    patcher.words = measuredWork(GraphicsQueue, Scratch).words;
+    releaseValue(patcher.words, OwnLabel, 1u);
+    wait(patcher.words, OwnLabel, WaitEqual, 1u);
+    Words replacement;
+    writeData(replacement, TailLabel, Published);
+    writeWords(patcher.words, Streams + StreamBytes, replacement);
+    rewind(patcher.words);
+    Stream next;
+    writeData(next.words, TailLabel, Recycled);
+    writeData(next.words, OwnLabel + sizeof(std::uint32_t), Recycled);
+    return {patcher, next};
+}
+
 template <typename T, std::size_t Extent>
 void write(std::span<std::byte> memory, std::uint64_t address, std::span<const T, Extent> items) {
     const auto offset = address - GuestBase;
@@ -726,6 +779,28 @@ int main(int argc, char** argv) {
                 return result.labels[3] == Published
                            ? Verdict{0, "the packets after the rewind were the ones the dispatch wrote"}
                            : Verdict{1, "the packets after the rewind were read before the dispatch wrote them: label " +
+                                            hex(result.labels[3])};
+            };
+        } else if (scenario == "rewind_post_wait_dispatch") {
+            streams = rewindPostWaitDispatch();
+            judge = [](const Replay& result) -> Verdict {
+                if (result.labels[1] != Recycled || result.labels[0] != 1u) {
+                    return {1, "the stream or its label did not finish"};
+                }
+                return result.labels[3] == Published
+                           ? Verdict{0, "the packets after the rewind were the ones the dispatch after the wait wrote"}
+                           : Verdict{1, "the packets after the rewind were read before the dispatch after the wait wrote "
+                                        "them: label " + hex(result.labels[3])};
+            };
+        } else if (scenario == "rewind_patched_next_submission") {
+            streams = rewindPatchedNextSubmission();
+            judge = [](const Replay& result) -> Verdict {
+                if (result.labels[1] != Recycled || result.labels[0] != 1u) {
+                    return {1, "the submissions or the label did not finish"};
+                }
+                return result.labels[3] == Published
+                           ? Verdict{0, "the next submission ran the packets the first one wrote"}
+                           : Verdict{1, "the next submission was read before the first one wrote it: label " +
                                             hex(result.labels[3])};
             };
         } else {

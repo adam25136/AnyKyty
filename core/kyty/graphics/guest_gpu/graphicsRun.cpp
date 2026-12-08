@@ -1579,7 +1579,10 @@ bool CommandProcessor::RewindSkipsLabelDrain(const Pm4Execution& execution, cons
 	auto& scheduler = GetScheduler();
 	if (scheduler.IsFree(tick) && !scheduler.PriorityOperationsPendingThrough(tick)) return false;
 	auto& buffers = m_renderer.GetBufferCache();
-	if (!GuestGpu::IsCommandProcessorThread() || buffers.IndirectWritesPending()) return false;
+	if (!GuestGpu::IsCommandProcessorThread() || buffers.IndirectWritesPending() ||
+	    m_pipeline->m_executed.Load() < m_pipeline->m_untracked_guest_write) {
+		return false;
+	}
 	for (const auto& cursor : execution.m_buffer_stack) {
 		const auto* begin   = &cursor == &execution.m_buffer_stack.back() ? packet + 1 : cursor.commands.data() + cursor.offset_dw;
 		const auto  address = reinterpret_cast<uint64_t>(begin);
@@ -2731,8 +2734,12 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 	if (execution.m_buffer_stack.empty() && !commands.empty()) {
 		m_submit_id = g_guest_submissions.fetch_add(1, std::memory_order_relaxed) + 1;
 		m_renderer.CollectHotPageWrites();
-		m_renderer.GetBufferCache().NoteCommandBuffer(reinterpret_cast<uint64_t>(commands.data()), commands.size_bytes());
-		execution.m_buffer_stack.push_back({commands});
+		const auto address = reinterpret_cast<uint64_t>(commands.data());
+		m_renderer.GetBufferCache().NoteCommandBuffer(address, commands.size_bytes());
+		const auto* write = m_pipeline != nullptr ? m_pipeline->FindPendingWrite(address, commands.size_bytes()) : nullptr;
+		const auto sequence = FetchSequence(address, commands.size_bytes(),
+		                                    std::max(m_rewind_fetch_sequence, write != nullptr ? write->sequence : 0));
+		execution.m_buffer_stack.push_back({.commands = commands, .fetch_sequence = sequence, .indirect = sequence != 0});
 	}
 	execution.m_suspended     = false;
 	execution.m_yield         = false;
@@ -2758,34 +2765,36 @@ static void CompletePendingGuestWrites(CommandScheduler& scheduler, uint64_t add
 	}
 }
 
+uint64_t CommandProcessor::FetchSequence(uint64_t address, uint64_t size, uint64_t sequence) {
+	if (sequence == 0 || !GuestRange {address, size}.Valid()) return sequence;
+	auto& buffers = m_renderer.GetBufferCache();
+	const bool command_processor = GuestGpu::IsCommandProcessorThread();
+	const bool buffer_readback = LibKernel::Memory::MayFaultOnGpuRead(address, size) ||
+	    (command_processor && buffers.MayBeGpuModified(address, size) && buffers.IsRegionGpuModified(address, size));
+	const bool needs_executor = m_pipeline->m_executed.Load() < sequence ||
+	    GetScheduler().HasPendingGuestOperations(address, size) || m_renderer.GetTextureCache().IsRegionGpuModified(address, size);
+	const bool can_readback_here = command_processor && buffer_readback && !needs_executor &&
+	    m_pipeline->OrderedSequence(Common::AlignDown(address, TRACKER_PAGE_SIZE),
+	                                Common::AlignUp(address + size, TRACKER_PAGE_SIZE)) <= m_pipeline->m_executed.Load();
+	if (can_readback_here) {
+		buffers.ReadMemory(address, size);
+	} else if (needs_executor || buffer_readback) {
+		sequence = EmitCallback([this, address, size] {
+			CompletePendingGuestWrites(GetScheduler(), address, size);
+			auto& cache = m_renderer.GetBufferCache();
+			if (cache.MayBeGpuModified(address, size) && cache.IsRegionGpuModified(address, size)) {
+				cache.ReadMemory(address, size);
+			}
+			m_renderer.GetTextureCache().FlushLazyReadback(address, size);
+		});
+	}
+	return sequence;
+}
+
 void CommandProcessor::ProcessIndirectBuffer(std::span<const uint32_t> commands, bool chain, bool dump) {
 	EXIT_IF(g_current_execution == nullptr || !g_current_execution->m_next_buffer.commands.empty());
-	const auto address = reinterpret_cast<uint64_t>(commands.data());
-	const auto size = commands.size_bytes();
-	auto sequence = std::max(std::exchange(m_fetch_sync_sequence, 0), m_rewind_fetch_sequence);
-	if (sequence != 0 && GuestRange {address, size}.Valid()) {
-		auto& buffers = m_renderer.GetBufferCache();
-		const bool command_processor = GuestGpu::IsCommandProcessorThread();
-		const bool buffer_readback = LibKernel::Memory::MayFaultOnGpuRead(address, size) ||
-		    (command_processor && buffers.MayBeGpuModified(address, size) && buffers.IsRegionGpuModified(address, size));
-		const bool needs_executor = m_pipeline->m_executed.Load() < sequence ||
-		    GetScheduler().HasPendingGuestOperations(address, size) || m_renderer.GetTextureCache().IsRegionGpuModified(address, size);
-		const bool can_readback_here = command_processor && buffer_readback && !needs_executor &&
-		    m_pipeline->OrderedSequence(Common::AlignDown(address, TRACKER_PAGE_SIZE),
-		                                Common::AlignUp(address + size, TRACKER_PAGE_SIZE)) <= m_pipeline->m_executed.Load();
-		if (can_readback_here) {
-			buffers.ReadMemory(address, size);
-		} else if (needs_executor || buffer_readback) {
-			sequence = EmitCallback([this, address, size] {
-				CompletePendingGuestWrites(GetScheduler(), address, size);
-				auto& cache = m_renderer.GetBufferCache();
-				if (cache.MayBeGpuModified(address, size) && cache.IsRegionGpuModified(address, size)) {
-					cache.ReadMemory(address, size);
-				}
-				m_renderer.GetTextureCache().FlushLazyReadback(address, size);
-			});
-		}
-	}
+	const auto sequence = FetchSequence(reinterpret_cast<uint64_t>(commands.data()), commands.size_bytes(),
+	                                    std::max(std::exchange(m_fetch_sync_sequence, 0), m_rewind_fetch_sequence));
 	g_current_execution->m_next_buffer = {.commands = commands, .fetch_sequence = sequence, .indirect = true, .dump = dump};
 	g_current_execution->m_chain = chain;
 }
