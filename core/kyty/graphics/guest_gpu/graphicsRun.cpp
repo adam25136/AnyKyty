@@ -1579,8 +1579,8 @@ bool CommandProcessor::RewindSkipsLabelDrain(const Pm4Execution& execution, cons
 	auto& scheduler = GetScheduler();
 	if (scheduler.IsFree(tick) && !scheduler.PriorityOperationsPendingThrough(tick)) return false;
 	auto& buffers = m_renderer.GetBufferCache();
-	if (!GuestGpu::IsCommandProcessorThread() || buffers.IndirectWritesPending() ||
-	    m_pipeline->m_executed.Load() < m_pipeline->m_untracked_guest_write) {
+	if (!GuestGpu::IsCommandProcessorThread() || m_pipeline->m_executed.Load() < m_pipeline->m_untracked_guest_write ||
+	    buffers.IndirectWritesPending()) {
 		return false;
 	}
 	for (const auto& cursor : execution.m_buffer_stack) {
