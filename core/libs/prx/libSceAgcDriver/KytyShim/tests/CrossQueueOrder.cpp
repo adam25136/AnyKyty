@@ -428,7 +428,7 @@ std::vector<Stream> rewindPostWaitDispatch() {
     return {stream};
 }
 
-std::vector<Stream> rewindPatchedNextSubmission() {
+std::vector<Stream> patchedNextSubmission(bool rewound) {
     Stream patcher;
     patcher.words = measuredWork(GraphicsQueue, Scratch).words;
     releaseValue(patcher.words, OwnLabel, 1u);
@@ -436,7 +436,7 @@ std::vector<Stream> rewindPatchedNextSubmission() {
     Words replacement;
     writeData(replacement, TailLabel, Published);
     writeWords(patcher.words, Streams + StreamBytes, replacement);
-    rewind(patcher.words);
+    if (rewound) rewind(patcher.words);
     Stream next;
     writeData(next.words, TailLabel, Recycled);
     writeData(next.words, OwnLabel + sizeof(std::uint32_t), Recycled);
@@ -660,6 +660,13 @@ Verdict dmaVerdict(const Replay& result) {
     return {0, "the wait passed on the value the DMA copy wrote"};
 }
 
+Verdict nextSubmissionVerdict(const Replay& result) {
+    if (result.labels[1] != Recycled || result.labels[0] != 1u) return {1, "the submissions or the label did not finish"};
+    return result.labels[3] == Published
+               ? Verdict{0, "the next submission ran the packets the first one wrote"}
+               : Verdict{1, "the next submission was read before the first one wrote it: label " + hex(result.labels[3])};
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -793,16 +800,11 @@ int main(int argc, char** argv) {
                                         "them: label " + hex(result.labels[3])};
             };
         } else if (scenario == "rewind_patched_next_submission") {
-            streams = rewindPatchedNextSubmission();
-            judge = [](const Replay& result) -> Verdict {
-                if (result.labels[1] != Recycled || result.labels[0] != 1u) {
-                    return {1, "the submissions or the label did not finish"};
-                }
-                return result.labels[3] == Published
-                           ? Verdict{0, "the next submission ran the packets the first one wrote"}
-                           : Verdict{1, "the next submission was read before the first one wrote it: label " +
-                                            hex(result.labels[3])};
-            };
+            streams = patchedNextSubmission(true);
+            judge = nextSubmissionVerdict;
+        } else if (scenario == "label_patched_next_submission") {
+            streams = patchedNextSubmission(false);
+            judge = nextSubmissionVerdict;
         } else {
             throw std::runtime_error("unknown scenario: " + std::string(scenario));
         }
